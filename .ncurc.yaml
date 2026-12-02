@@ -3,5 +3,12 @@ reject: [
   ## TODO: Added "@hapi/catbox", "@hapi/catbox-memory" to ncurc for dep:check to ignore updates due to breaking changes which should be handled by another story
   "@hapi/catbox",
   "@hapi/catbox-memory",
-  "eslint"
+  "eslint",
+  # TODO: hold the mojaloop/project#4605 set (central-services-logger 12, central-services-stream 12,
+  # database-lib 12, central-services-shared 20). Those releases leave the process exit to the application
+  # through Util.startingProcess, which this service does not use yet, so its SIGTERM and crash shutdown
+  # would change. Move all four together when the service adopts startingProcess under #4605.
+  "@mojaloop/central-services-logger",
+  "@mojaloop/central-services-stream",
+  "@mojaloop/central-services-shared"
 ]
