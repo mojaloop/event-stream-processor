@@ -2,6 +2,8 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+### [12.0.3](https://github.com/mojaloop/event-stream-processor/compare/v12.0.2...v12.0.3) (2026-12-04)
+
 ### [12.0.2](https://github.com/mojaloop/event-stream-processor/compare/v12.0.1...v12.0.2) (2026-10-10)
 
 
