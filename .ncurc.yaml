@@ -3,5 +3,8 @@ reject: [
   ## TODO: Added "@hapi/catbox", "@hapi/catbox-memory" to ncurc for dep:check to ignore updates due to breaking changes which should be handled by another story
   "@hapi/catbox",
   "@hapi/catbox-memory",
-  "eslint"
+  "eslint",
+  # TODO: hold audit-ci at 7.x. audit-ci 8 accepts its options from a config file only, and the mojaloop/build orb's
+  # vulnerability check runs `npm run audit:check -- -o json`, which 8 rejects. Lift once the orb drops the flag.
+  "audit-ci"
 ]
