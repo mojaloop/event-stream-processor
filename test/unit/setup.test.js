@@ -1,0 +1,139 @@
+/*****
+ License
+ --------------
+ Copyright © 2020-2026 Mojaloop Foundation
+ The Mojaloop files are made available by the Mojaloop Foundation under the Apache License, Version 2.0 (the "License") and you may not use these files except in compliance with the License. You may obtain a copy of the License at
+
+ http://www.apache.org/licenses/LICENSE-2.0
+
+ Unless required by applicable law or agreed to in writing, the Mojaloop files are distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions and limitations under the License.
+
+ Contributors
+ --------------
+ This is the official list of the Mojaloop project contributors for this file.
+ Names of the original copyright holders (individuals or organizations)
+ should be listed with a '*' in the first column. People who have
+ contributed from an organization can be listed under the organization
+ that actually holds the copyright for their contributions (see the
+ Mojaloop Foundation for an example). Those individuals should have
+ their names indented and be marked with a '-'. Email address can be added
+ optionally within square brackets <email>.
+
+ * Mojaloop Foundation
+ - Juan Correa <code@juancorrea.io>
+ --------------
+ * Mojaloop Foundation
+ - Juan Correa <code@juancorrea.io>
+ --------------
+ ******/
+
+'use strict'
+
+const test = require('tape')
+const sinon = require('sinon')
+const proxyquire = require('proxyquire').noCallThru()
+const { EventEmitter } = require('node:events')
+
+const createSetup = ({ registerFails = false } = {}) => {
+  const consumer = new EventEmitter()
+  consumer.commitMessageSync = sinon.stub()
+  const Consumer = {
+    createHandler: registerFails ? sinon.stub().rejects(new Error('kafka down')) : sinon.stub().resolves(),
+    getConsumer: sinon.stub().returns(consumer),
+    isConsumerAutoCommitEnabled: sinon.stub().returns(false),
+    disconnectAll: sinon.stub().resolves()
+  }
+  const server = { stop: sinon.stub().resolves() }
+  const createHealthCheckServer = sinon.stub().resolves(server)
+  const TraceObservable = {
+    initializeCache: sinon.stub().resolves(true),
+    stopCache: sinon.stub().resolves()
+  }
+  const ElasticSearchClient = { close: sinon.stub() }
+  const apmAgent = { flush: sinon.stub().callsFake(cb => cb()) }
+  const Logger = { debug: sinon.stub(), error: sinon.stub() }
+  const Rx = require('rxjs')
+  const elasticsearchClientObservable = sinon.stub().returns(Rx.EMPTY)
+
+  const { setup, stop } = proxyquire('../../src/setup', {
+    '@mojaloop/central-services-shared': {
+      Util: {
+        Kafka: {
+          transformGeneralTopicName: sinon.stub().returns('topic-event'),
+          getKafkaConfig: sinon.stub().returns({ rdkafkaConf: {} })
+        }
+      },
+      Enum: { Events: { Event: { Action: { EVENT: 'event' }, Type: { EVENT: 'event' } } }, Kafka: { Config: { CONSUMER: 'CONSUMER' } } },
+      HealthCheck: { HealthCheck: sinon.stub() }
+    },
+    '@mojaloop/central-services-stream': { Util: { Consumer } },
+    '@mojaloop/central-services-logger': Logger,
+    '@mojaloop/central-services-health': { createHealthCheckServer, defaultHealthHandler: sinon.stub() },
+    './lib/config': {
+      PORT: 3082,
+      CACHE_CONFIG: {},
+      KAFKA_CONFIG: { TOPIC_TEMPLATES: { GENERAL_TOPIC_TEMPLATE: { TEMPLATE: 'topic-{{functionality}}' } } }
+    },
+    './lib/healthCheck/subServiceHealth': { getSubServiceHealthBroker: sinon.stub() },
+    './observables': { TraceObservable, elasticsearchClientObservable },
+    './lib/efk': { ElasticSearchClient },
+    './lib/tracer': { agent: apmAgent }
+  })
+
+  return { setup, stop, consumer, Consumer, server, createHealthCheckServer, TraceObservable, ElasticSearchClient, apmAgent, elasticsearchClientObservable }
+}
+
+test('setup starts the consumer, the cache and the health check server, and processes messages', async t => {
+  const ctx = createSetup()
+  await ctx.setup()
+
+  t.ok(ctx.Consumer.createHandler.calledOnce, 'consumer handler created')
+  t.ok(ctx.TraceObservable.initializeCache.calledOnce, 'cache initialised')
+  t.ok(ctx.createHealthCheckServer.calledOnceWith(3082), 'health check server started')
+
+  const message = { value: { metadata: { event: { type: 'log' } } } }
+  ctx.consumer.emit('message', message)
+  await new Promise(resolve => setImmediate(resolve))
+  t.ok(ctx.elasticsearchClientObservable.calledOnceWith({ message }), 'message sent to Elasticsearch')
+  t.ok(ctx.consumer.commitMessageSync.calledOnceWith(message), 'message committed')
+
+  await ctx.stop()
+  t.end()
+})
+
+test('stop closes what setup opened, once, health check server first', async t => {
+  const ctx = createSetup()
+  await ctx.setup()
+
+  await ctx.stop()
+  await ctx.stop()
+
+  t.ok(ctx.server.stop.calledOnceWith({ timeout: 5000 }), 'health check server stopped once')
+  t.ok(ctx.Consumer.disconnectAll.calledOnce, 'Kafka consumer disconnected once')
+  t.ok(ctx.server.stop.calledBefore(ctx.Consumer.disconnectAll), 'server stopped before the consumer')
+  t.ok(ctx.Consumer.disconnectAll.calledBefore(ctx.apmAgent.flush), 'consumer disconnected before the APM flush')
+  t.ok(ctx.TraceObservable.stopCache.called, 'trace cache stopped')
+  t.ok(ctx.ElasticSearchClient.close.called, 'Elasticsearch client closed')
+
+  ctx.consumer.emit('message', { value: { metadata: { event: { type: 'log' } } } })
+  await new Promise(resolve => setImmediate(resolve))
+  t.ok(ctx.elasticsearchClientObservable.notCalled, 'no message processed after stop')
+  t.end()
+})
+
+test('stop after a failed setup closes the consumer and skips the server it never started', async t => {
+  const ctx = createSetup({ registerFails: true })
+  try {
+    await ctx.setup()
+    t.fail('setup should reject')
+  } catch (err) {
+    t.equal(err.message, 'kafka down', 'setup rejects')
+  }
+
+  await ctx.stop()
+  t.ok(ctx.createHealthCheckServer.notCalled, 'health check server never started')
+  t.ok(ctx.server.stop.notCalled, 'no server to stop')
+  t.ok(ctx.Consumer.disconnectAll.calledOnce, 'consumer disconnected')
+  t.ok(ctx.TraceObservable.stopCache.calledOnce, 'trace cache stopped')
+  t.end()
+})

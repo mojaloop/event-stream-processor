@@ -30,11 +30,6 @@ const test = require('tape')
 const sinon = require('sinon')
 const proxyquire = require('proxyquire').noCallThru()
 
-// Suppress UnsubscriptionError from async Observable.create teardown
-process.on('unhandledRejection', (err) => {
-  if (err && err.message && err.message.includes('unsubscribe is not a function')) { /* suppress */ }
-})
-
 // Force exit after all tests complete (async schedulers keep event loop alive)
 test.onFinish(() => process.exit(0))
 
@@ -94,6 +89,7 @@ const setupModule = (overrides = {}) => {
 
   const clientMock = {
     start: sinon.stub().resolves(),
+    stop: sinon.stub().resolves(),
     get: overrides.clientGet || sinon.stub().resolves(null),
     set: overrides.clientSet || sinon.stub().resolves(),
     drop: overrides.clientDrop || sinon.stub().resolves()
@@ -193,6 +189,27 @@ test('initializeCache creates and starts client', async t => {
   t.ok(CatboxClientStub.calledOnce, 'Catbox.Client created')
   t.ok(clientMock.start.calledOnce, 'client.start called')
   t.equal(result, true, 'returns true')
+  t.end()
+})
+
+test('stopCache cancels the stale-trace timers and stops the client once', async t => {
+  const { mod, clientMock, scheduleSub } = setupModule()
+  await mod.stopCache()
+  t.ok(clientMock.stop.notCalled, 'nothing to stop before initializeCache')
+
+  await mod.initializeCache()
+  await new Promise((resolve, reject) => {
+    mod.cacheSpanContextObservable({
+      spanContext: createStartSpanContext(),
+      state: { status: 'success' },
+      content: {}
+    }).subscribe({ next: resolve, error: reject })
+  })
+
+  await mod.stopCache()
+  await mod.stopCache()
+  t.ok(scheduleSub.unsubscribe.called, 'stale-trace timer cancelled')
+  t.equal(clientMock.stop.callCount, 1, 'client stopped once')
   t.end()
 })
 

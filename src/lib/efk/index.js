@@ -93,6 +93,12 @@ const ElasticSearchClient = (() => {
         instance = await createInstance()
       }
       return instance
+    },
+    close: () => {
+      if (instance) {
+        instance.close()
+        instance = undefined
+      }
     }
   }
 })()

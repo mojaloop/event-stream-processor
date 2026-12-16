@@ -54,12 +54,12 @@ const addElasticsearchMetaData = (value) => {
   }
 }
 
-const Rx = require('rxjs')
 const { ElasticSearchClient } = require('../lib/efk')
+const { asyncObservable } = require('../lib/asyncObservable')
 const Logger = require('@mojaloop/central-services-logger')
 
 const elasticsearchClientObservable = ({ message }) => {
-  return Rx.Observable.create(async observable => {
+  return asyncObservable(async observable => {
     try {
       const client = await ElasticSearchClient.getInstance()
       await client.index({

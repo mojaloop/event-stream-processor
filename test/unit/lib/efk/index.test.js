@@ -120,6 +120,24 @@ test('ElasticSearchClient.getInstance returns cached on second call', async t =>
   t.end()
 })
 
+test('ElasticSearchClient.close closes the client once and the next getInstance creates a new one', async t => {
+  const { elasticsearchMock, clientMock, createModule } = setupMocks()
+  clientMock.close = sinon.stub()
+  const efk = createModule()
+
+  efk.ElasticSearchClient.close()
+  t.ok(clientMock.close.notCalled, 'nothing to close before getInstance')
+
+  await efk.ElasticSearchClient.getInstance()
+  efk.ElasticSearchClient.close()
+  efk.ElasticSearchClient.close()
+  t.equal(clientMock.close.callCount, 1, 'client closed once')
+
+  await efk.ElasticSearchClient.getInstance()
+  t.equal(elasticsearchMock.Client.callCount, 2, 'getInstance after close creates a new client')
+  t.end()
+})
+
 test('ElasticSearchClient.getInstance error path logs and rethrows', async t => {
   const pingErr = new Error('ping failed')
   pingErr.stack = 'ping failed stack'
@@ -174,6 +192,8 @@ test('initLogger error handler executes', async t => {
   await efk.initLogger('prefix', {})
   t.ok(eventHandlers.error, 'error handler exists')
   eventHandlers.error(new Error('test error'))
+  // Keep the handler until the rejection has been reported
+  await new Promise(resolve => setImmediate(resolve))
   t.pass('error handler executed')
   t.end()
 })

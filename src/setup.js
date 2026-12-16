@@ -45,13 +45,24 @@ const { createHealthCheckServer, defaultHealthHandler } = require('@mojaloop/cen
 const packageJson = require('../package.json')
 const { getSubServiceHealthBroker } = require('./lib/healthCheck/subServiceHealth')
 const Observables = require('./observables')
-const { initializeCache } = Observables.TraceObservable
+const { initializeCache, stopCache } = Observables.TraceObservable
+const { ElasticSearchClient } = require('./lib/efk')
+const { agent: apmAgent } = require('./lib/tracer')
+
+// How long the health check server waits for open requests when the service stops
+const SERVER_STOP_TIMEOUT_MS = 5000
+
+// What setup() opened, so that stop() can close it
+let healthCheckServer = null
+let subscriptions = []
+let consumerRegistered = false
 
 const setup = async () => {
   Rx.config.onUnhandledError = (err) => {
     console.warn(err)
   }
   Rx.config.useDeprecatedNextContext = true
+  consumerRegistered = true
   await registerEventHandler()
   await initializeCache(Config.CACHE_CONFIG)
   const topicName = Kafka.transformGeneralTopicName(Config.KAFKA_CONFIG.TOPIC_TEMPLATES.GENERAL_TOPIC_TEMPLATE.TEMPLATE, Enum.Events.Event.Action.EVENT)
@@ -59,7 +70,7 @@ const setup = async () => {
   const healthCheck = new HealthCheck(packageJson, [
     getSubServiceHealthBroker
   ])
-  await createHealthCheckServer(Config.PORT, defaultHealthHandler(healthCheck))
+  healthCheckServer = await createHealthCheckServer(Config.PORT, defaultHealthHandler(healthCheck))
 
   const topicObservable = Rx.Observable.create((observer) => {
     consumer.on('message', async (message) => {
@@ -73,13 +84,13 @@ const setup = async () => {
 
   const sharedMessageObservable = topicObservable.pipe(share(), catchError(e => { return Rx.onErrorResumeNext(sharedMessageObservable) }))
 
-  sharedMessageObservable.subscribe(async props => {
+  subscriptions.push(sharedMessageObservable.subscribe(async props => {
     Observables.elasticsearchClientObservable(props).subscribe({
       next: v => Logger.debug(v),
       error: (e) => Logger.error(e.stack),
       completed: () => Logger.debug('elastic API log completed')
     })
-  })
+  }))
 
   const tracingObservable = sharedMessageObservable.pipe(
     filter(props => props.message.value.metadata.event.type === 'trace'),
@@ -90,13 +101,42 @@ const setup = async () => {
     flatMap(Observables.TraceObservable.sendTraceToApmObservable),
     catchError(e => { return Rx.onErrorResumeNext(tracingObservable) }))
 
-  tracingObservable.subscribe({
+  subscriptions.push(tracingObservable.subscribe({
     next: traceId => {
       Logger.debug(`traceId ${traceId} sent to APM`)
     },
     error: (e) => Logger.error(e.stack),
     completed: () => Logger.debug('trace info sent')
-  })
+  }))
+}
+
+/**
+ * @function stop
+ *
+ * @description Closes what setup() opened. The health check server goes first, then the Kafka consumer, so that no
+ * message is committed after the pipelines stop processing. Then the pipelines are unsubscribed, the spans already
+ * handed to the APM agent are flushed, and the trace cache (with its stale-trace timers) and the Elasticsearch client
+ * are closed. It is safe to call more than once, and after a setup() that failed part way.
+ *
+ * @returns {Promise<void>}
+ */
+const stop = async () => {
+  const server = healthCheckServer
+  healthCheckServer = null
+  if (server) await server.stop({ timeout: SERVER_STOP_TIMEOUT_MS })
+
+  if (consumerRegistered) {
+    consumerRegistered = false
+    await Consumer.disconnectAll()
+  }
+
+  const openSubscriptions = subscriptions
+  subscriptions = []
+  openSubscriptions.forEach(subscription => subscription.unsubscribe())
+
+  await new Promise(resolve => apmAgent.flush(() => resolve()))
+  await stopCache()
+  ElasticSearchClient.close()
 }
 
 /**
@@ -124,5 +164,6 @@ const registerEventHandler = async () => {
 }
 
 module.exports = {
-  setup
+  setup,
+  stop
 }

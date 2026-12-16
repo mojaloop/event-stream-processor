@@ -3,7 +3,9 @@ const Tracer = require('@mojaloop/elastic-apm-node-opentracing')
 const Config = require('../config')
 
 const agent = (function () {
-  const self = Agent.start(Config.APM)
+  // Util.startingProcess owns uncaught exceptions; the agent's own handler would exit the process with code 1 as soon
+  // as it has reported the error, racing the service's stop
+  const self = Agent.start({ ...Config.APM, captureExceptions: false })
   this.agent = self
   self.captureError()
   return this
