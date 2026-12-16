@@ -67,7 +67,7 @@
     "traceparent": "1.0.0"
   },
   "devDependencies": {
-    "audit-ci": "7.1.0",
+    "audit-ci": "8.0.1",
     "eslint": "8.57.1",
     "faucet": "0.0.4",
     "npm-check-updates": "23.1.1",
@@ -88,7 +88,7 @@
     "form-data": "4.0.7",
     "trim": "0.0.3",
     "cookie": "1.1.1",
-    "cross-spawn": "7.1.2",
+    "cross-spawn@7": "7.1.2",
     "js-yaml": "4.3.3",
     "qs": "6.17.2",
     "axios": "1.22.0",
