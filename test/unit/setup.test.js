@@ -34,7 +34,7 @@ const sinon = require('sinon')
 const proxyquire = require('proxyquire').noCallThru()
 const { EventEmitter } = require('node:events')
 
-const createSetup = ({ registerFails = false } = {}) => {
+const createSetup = ({ registerFails = false, serverStopFails = false, cacheStopFails = false } = {}) => {
   const consumer = new EventEmitter()
   consumer.commitMessageSync = sinon.stub()
   const Consumer = {
@@ -43,11 +43,11 @@ const createSetup = ({ registerFails = false } = {}) => {
     isConsumerAutoCommitEnabled: sinon.stub().returns(false),
     disconnectAll: sinon.stub().resolves()
   }
-  const server = { stop: sinon.stub().resolves() }
+  const server = { stop: serverStopFails ? sinon.stub().rejects(new Error('server stop failed')) : sinon.stub().resolves() }
   const createHealthCheckServer = sinon.stub().resolves(server)
   const TraceObservable = {
     initializeCache: sinon.stub().resolves(true),
-    stopCache: sinon.stub().resolves()
+    stopCache: cacheStopFails ? sinon.stub().rejects(new Error('cache stop failed')) : sinon.stub().resolves()
   }
   const ElasticSearchClient = { close: sinon.stub() }
   const apmAgent = { flush: sinon.stub().callsFake(cb => cb()) }
@@ -135,5 +135,32 @@ test('stop after a failed setup closes the consumer and skips the server it neve
   t.ok(ctx.server.stop.notCalled, 'no server to stop')
   t.ok(ctx.Consumer.disconnectAll.calledOnce, 'consumer disconnected')
   t.ok(ctx.TraceObservable.stopCache.calledOnce, 'trace cache stopped')
+  t.end()
+})
+
+test('stop runs every step when some fail and throws their errors together', async t => {
+  const ctx = createSetup({ serverStopFails: true, cacheStopFails: true })
+  await ctx.setup()
+
+  try {
+    await ctx.stop()
+    t.fail('stop should reject')
+  } catch (err) {
+    t.ok(err instanceof AggregateError, 'rejects with an AggregateError')
+    t.equal(err.message, 'stop failed', 'AggregateError message')
+    t.deepEqual(err.errors.map(e => e.message), ['server stop failed', 'cache stop failed'], 'both failures reported, in step order')
+  }
+  t.ok(ctx.Consumer.disconnectAll.calledOnce, 'consumer disconnected after the server stop failed')
+  t.ok(ctx.apmAgent.flush.calledOnce, 'APM agent flushed')
+  t.ok(ctx.ElasticSearchClient.close.calledOnce, 'Elasticsearch client closed after the cache stop failed')
+
+  ctx.consumer.emit('message', { value: { metadata: { event: { type: 'log' } } } })
+  await new Promise(resolve => setImmediate(resolve))
+  t.ok(ctx.elasticsearchClientObservable.notCalled, 'pipelines unsubscribed')
+
+  ctx.TraceObservable.stopCache.resolves()
+  await ctx.stop()
+  t.ok(ctx.server.stop.calledOnce, 'a second stop does not retry the server')
+  t.ok(ctx.Consumer.disconnectAll.calledOnce, 'a second stop does not disconnect again')
   t.end()
 })

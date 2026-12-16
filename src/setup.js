@@ -116,27 +116,42 @@ const setup = async () => {
  * @description Closes what setup() opened. The health check server goes first, then the Kafka consumer, so that no
  * message is committed after the pipelines stop processing. Then the pipelines are unsubscribed, the spans already
  * handed to the APM agent are flushed, and the trace cache (with its stale-trace timers) and the Elasticsearch client
- * are closed. It is safe to call more than once, and after a setup() that failed part way.
+ * are closed. Every step runs even if an earlier one fails; the failures are thrown together at the end as an
+ * AggregateError. It is safe to call more than once, and after a setup() that failed part way.
  *
  * @returns {Promise<void>}
+ * @throws {AggregateError} - if any step failed
  */
 const stop = async () => {
-  const server = healthCheckServer
-  healthCheckServer = null
-  if (server) await server.stop({ timeout: SERVER_STOP_TIMEOUT_MS })
-
-  if (consumerRegistered) {
-    consumerRegistered = false
-    await Consumer.disconnectAll()
+  const steps = [
+    async () => {
+      const server = healthCheckServer
+      healthCheckServer = null
+      if (server) await server.stop({ timeout: SERVER_STOP_TIMEOUT_MS })
+    },
+    async () => {
+      if (!consumerRegistered) return
+      consumerRegistered = false
+      await Consumer.disconnectAll()
+    },
+    () => {
+      const openSubscriptions = subscriptions
+      subscriptions = []
+      openSubscriptions.forEach(subscription => subscription.unsubscribe())
+    },
+    () => new Promise(resolve => apmAgent.flush(() => resolve())),
+    () => stopCache(),
+    () => ElasticSearchClient.close()
+  ]
+  const failures = []
+  for (const step of steps) {
+    try {
+      await step()
+    } catch (err) {
+      failures.push(err)
+    }
   }
-
-  const openSubscriptions = subscriptions
-  subscriptions = []
-  openSubscriptions.forEach(subscription => subscription.unsubscribe())
-
-  await new Promise(resolve => apmAgent.flush(() => resolve()))
-  await stopCache()
-  ElasticSearchClient.close()
+  if (failures.length) throw new AggregateError(failures, 'stop failed')
 }
 
 /**

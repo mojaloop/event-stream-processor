@@ -33,14 +33,16 @@ const proxyquire = require('proxyquire').noCallThru()
 test('index.js hands setup and stop to Util.startingProcess', t => {
   const setup = sinon.stub()
   const stop = sinon.stub()
-  const startingProcess = sinon.stub()
+  const started = Promise.resolve()
+  const startingProcess = sinon.stub().returns(started)
 
-  proxyquire('../../src/index', {
+  const exported = proxyquire('../../src/index', {
     './setup': { setup, stop },
     '@mojaloop/central-services-shared': { Util: { startingProcess } }
   })
 
   t.ok(startingProcess.calledOnceWithExactly(setup, stop), 'startingProcess(setup, stop) called')
   t.ok(setup.notCalled, 'setup is left to startingProcess')
+  t.equal(exported, started, 'exports the startingProcess promise')
   t.end()
 })

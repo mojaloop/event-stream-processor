@@ -28,9 +28,9 @@
 
 'use strict'
 
-const { Util } = require('@mojaloop/central-services-shared')
+const { Util: { startingProcess } } = require('@mojaloop/central-services-shared')
 const { setup, stop } = require('./setup')
 
 // startingProcess owns the process exit: SIGINT/SIGTERM, an uncaught exception, an unhandled rejection or a failed
 // setup() run stop() and end the process
-Util.startingProcess(setup, stop)
+module.exports = startingProcess(setup, stop)
