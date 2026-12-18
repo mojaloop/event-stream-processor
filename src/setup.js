@@ -75,7 +75,7 @@ const setup = async () => {
   const topicObservable = Rx.Observable.create((observer) => {
     // Nothing awaits this listener: an error thrown here would be an unhandled rejection, which ends the process under
     // startingProcess. Processing and commit failures (e.g. a commit during a rebalance) are logged instead.
-    consumer.on('message', async (message) => {
+    const onMessage = async (message) => {
       try {
         Logger.debug(`Central-Event-Processor :: Topic ${topicName} :: Payload: \n${JSON.stringify(message.value, null, 2)}`)
         observer.next({ message })
@@ -89,7 +89,11 @@ const setup = async () => {
       } catch (err) {
         Logger.error(`Event Stream Processor: commit failed on ${topicName}`, err)
       }
-    })
+    }
+    consumer.on('message', onMessage)
+    // Teardown: when the last subscriber unsubscribes (stop(), or share() resetting before a resubscribe), remove the
+    // listener, so that a later subscription does not add a second one and no message is committed after unsubscribing
+    return () => consumer.removeListener('message', onMessage)
   })
 
   const sharedMessageObservable = topicObservable.pipe(share(), catchError(e => { return Rx.onErrorResumeNext(sharedMessageObservable) }))

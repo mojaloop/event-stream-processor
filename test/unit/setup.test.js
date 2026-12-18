@@ -45,14 +45,15 @@ const createSetup = ({ registerFails = false, serverStopFails = false, cacheStop
   }
   const server = { stop: serverStopFails ? sinon.stub().rejects(new Error('server stop failed')) : sinon.stub().resolves() }
   const createHealthCheckServer = sinon.stub().resolves(server)
+  const Rx = require('rxjs')
   const TraceObservable = {
     initializeCache: sinon.stub().resolves(true),
-    stopCache: cacheStopFails ? sinon.stub().rejects(new Error('cache stop failed')) : sinon.stub().resolves()
+    stopCache: cacheStopFails ? sinon.stub().rejects(new Error('cache stop failed')) : sinon.stub().resolves(),
+    extractContextObservable: sinon.stub().returns(Rx.EMPTY)
   }
   const ElasticSearchClient = { close: sinon.stub() }
   const apmAgent = { flush: sinon.stub().callsFake(cb => cb()) }
   const Logger = { debug: sinon.stub(), error: sinon.stub() }
-  const Rx = require('rxjs')
   const elasticsearchClientObservable = elasticError ? sinon.stub().throws(elasticError) : sinon.stub().returns(Rx.EMPTY)
 
   const { setup, stop } = proxyquire('../../src/setup', {
@@ -246,5 +247,43 @@ test('a failure starting the Elasticsearch log is logged and does not become an 
   t.deepEqual(unhandled, [], 'no unhandled rejection')
 
   await ctx.stop()
+  t.end()
+})
+
+test('the tracing pipeline resubscribes after an error without adding another message listener', async t => {
+  const unhandled = trackUnhandledRejections(t)
+  const ctx = createSetup()
+  await ctx.setup()
+  t.equal(ctx.consumer.listenerCount('message'), 1, 'one message listener after setup')
+
+  // A message without metadata makes the tracing filter throw, and catchError resubscribes the pipeline
+  for (let i = 0; i < 3; i++) {
+    ctx.consumer.emit('message', { value: {} })
+    await flush()
+    t.equal(ctx.consumer.listenerCount('message'), 1, `still one message listener after pipeline error ${i + 1}`)
+  }
+
+  const traceMessage = { value: { metadata: { event: { type: 'trace' } } } }
+  ctx.consumer.emit('message', traceMessage)
+  await flush()
+  t.ok(ctx.TraceObservable.extractContextObservable.calledOnceWith({ message: traceMessage }), 'resubscribed pipeline processes the next trace message once')
+  t.equal(ctx.consumer.commitMessageSync.callCount, 4, 'each message committed once')
+  t.deepEqual(unhandled, [], 'no unhandled rejection')
+
+  await ctx.stop()
+  t.end()
+})
+
+test('stop removes the message listener, so a later message is neither processed nor committed', async t => {
+  const ctx = createSetup()
+  await ctx.setup()
+
+  await ctx.stop()
+  t.equal(ctx.consumer.listenerCount('message'), 0, 'message listener removed')
+
+  ctx.consumer.emit('message', { value: { metadata: { event: { type: 'log' } } } })
+  await flush()
+  t.ok(ctx.elasticsearchClientObservable.notCalled, 'message not processed')
+  t.ok(ctx.consumer.commitMessageSync.notCalled, 'message not committed')
   t.end()
 })
