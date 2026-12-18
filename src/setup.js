@@ -73,23 +73,37 @@ const setup = async () => {
   healthCheckServer = await createHealthCheckServer(Config.PORT, defaultHealthHandler(healthCheck))
 
   const topicObservable = Rx.Observable.create((observer) => {
+    // Nothing awaits this listener: an error thrown here would be an unhandled rejection, which ends the process under
+    // startingProcess. Processing and commit failures (e.g. a commit during a rebalance) are logged instead.
     consumer.on('message', async (message) => {
-      Logger.debug(`Central-Event-Processor :: Topic ${topicName} :: Payload: \n${JSON.stringify(message.value, null, 2)}`)
-      observer.next({ message })
-      if (!Consumer.isConsumerAutoCommitEnabled(topicName)) {
-        consumer.commitMessageSync(message)
+      try {
+        Logger.debug(`Central-Event-Processor :: Topic ${topicName} :: Payload: \n${JSON.stringify(message.value, null, 2)}`)
+        observer.next({ message })
+      } catch (err) {
+        Logger.error(`Event Stream Processor: processing failed on ${topicName}`, err)
+      }
+      try {
+        if (!Consumer.isConsumerAutoCommitEnabled(topicName)) {
+          consumer.commitMessageSync(message)
+        }
+      } catch (err) {
+        Logger.error(`Event Stream Processor: commit failed on ${topicName}`, err)
       }
     })
   })
 
   const sharedMessageObservable = topicObservable.pipe(share(), catchError(e => { return Rx.onErrorResumeNext(sharedMessageObservable) }))
 
-  subscriptions.push(sharedMessageObservable.subscribe(async props => {
-    Observables.elasticsearchClientObservable(props).subscribe({
-      next: v => Logger.debug(v),
-      error: (e) => Logger.error(e.stack),
-      completed: () => Logger.debug('elastic API log completed')
-    })
+  subscriptions.push(sharedMessageObservable.subscribe(props => {
+    try {
+      Observables.elasticsearchClientObservable(props).subscribe({
+        next: v => Logger.debug(v),
+        error: (e) => Logger.error(e.stack),
+        completed: () => Logger.debug('elastic API log completed')
+      })
+    } catch (err) {
+      Logger.error('Event Stream Processor: Elasticsearch logging failed', err)
+    }
   }))
 
   const tracingObservable = sharedMessageObservable.pipe(

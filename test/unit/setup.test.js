@@ -34,13 +34,13 @@ const sinon = require('sinon')
 const proxyquire = require('proxyquire').noCallThru()
 const { EventEmitter } = require('node:events')
 
-const createSetup = ({ registerFails = false, serverStopFails = false, cacheStopFails = false } = {}) => {
+const createSetup = ({ registerFails = false, serverStopFails = false, cacheStopFails = false, commitError = null, autoCommitCheckError = null, elasticError = null } = {}) => {
   const consumer = new EventEmitter()
-  consumer.commitMessageSync = sinon.stub()
+  consumer.commitMessageSync = commitError ? sinon.stub().throws(commitError) : sinon.stub()
   const Consumer = {
     createHandler: registerFails ? sinon.stub().rejects(new Error('kafka down')) : sinon.stub().resolves(),
     getConsumer: sinon.stub().returns(consumer),
-    isConsumerAutoCommitEnabled: sinon.stub().returns(false),
+    isConsumerAutoCommitEnabled: autoCommitCheckError ? sinon.stub().throws(autoCommitCheckError) : sinon.stub().returns(false),
     disconnectAll: sinon.stub().resolves()
   }
   const server = { stop: serverStopFails ? sinon.stub().rejects(new Error('server stop failed')) : sinon.stub().resolves() }
@@ -53,7 +53,7 @@ const createSetup = ({ registerFails = false, serverStopFails = false, cacheStop
   const apmAgent = { flush: sinon.stub().callsFake(cb => cb()) }
   const Logger = { debug: sinon.stub(), error: sinon.stub() }
   const Rx = require('rxjs')
-  const elasticsearchClientObservable = sinon.stub().returns(Rx.EMPTY)
+  const elasticsearchClientObservable = elasticError ? sinon.stub().throws(elasticError) : sinon.stub().returns(Rx.EMPTY)
 
   const { setup, stop } = proxyquire('../../src/setup', {
     '@mojaloop/central-services-shared': {
@@ -80,8 +80,19 @@ const createSetup = ({ registerFails = false, serverStopFails = false, cacheStop
     './lib/tracer': { agent: apmAgent }
   })
 
-  return { setup, stop, consumer, Consumer, server, createHealthCheckServer, TraceObservable, ElasticSearchClient, apmAgent, elasticsearchClientObservable }
+  return { setup, stop, consumer, Consumer, server, createHealthCheckServer, TraceObservable, ElasticSearchClient, apmAgent, elasticsearchClientObservable, Logger }
 }
+
+// Collects the unhandled rejections raised while a test runs (they would end the service under startingProcess)
+const trackUnhandledRejections = (t) => {
+  const reasons = []
+  const handler = (reason) => reasons.push(reason)
+  process.on('unhandledRejection', handler)
+  t.teardown(() => process.removeListener('unhandledRejection', handler))
+  return reasons
+}
+
+const flush = () => new Promise(resolve => setImmediate(resolve))
 
 test('setup starts the consumer, the cache and the health check server, and processes messages', async t => {
   const ctx = createSetup()
@@ -162,5 +173,78 @@ test('stop runs every step when some fail and throws their errors together', asy
   await ctx.stop()
   t.ok(ctx.server.stop.calledOnce, 'a second stop does not retry the server')
   t.ok(ctx.Consumer.disconnectAll.calledOnce, 'a second stop does not disconnect again')
+  t.end()
+})
+
+test('a failed commit is logged and does not become an unhandled rejection', async t => {
+  const unhandled = trackUnhandledRejections(t)
+  const commitError = Object.assign(new Error('Local: Erroneous state'), { code: -172 })
+  const ctx = createSetup({ commitError })
+  await ctx.setup()
+
+  const message = { value: { metadata: { event: { type: 'log' } } } }
+  ctx.consumer.emit('message', message)
+  ctx.consumer.emit('message', message)
+  await flush()
+
+  t.ok(ctx.consumer.commitMessageSync.calledTwice, 'commit attempted for each message')
+  t.ok(ctx.Logger.error.calledWith('Event Stream Processor: commit failed on topic-event', commitError), 'commit failure logged')
+  t.ok(ctx.elasticsearchClientObservable.calledTwice, 'messages still processed after a failed commit')
+  t.deepEqual(unhandled, [], 'no unhandled rejection')
+
+  await ctx.stop()
+  t.end()
+})
+
+test('a failed auto-commit check is logged and does not become an unhandled rejection', async t => {
+  const unhandled = trackUnhandledRejections(t)
+  const autoCommitCheckError = new Error('No consumer found for topic topic-event')
+  const ctx = createSetup({ autoCommitCheckError })
+  await ctx.setup()
+
+  ctx.consumer.emit('message', { value: { metadata: { event: { type: 'log' } } } })
+  await flush()
+
+  t.ok(ctx.Logger.error.calledWith('Event Stream Processor: commit failed on topic-event', autoCommitCheckError), 'failure logged')
+  t.ok(ctx.consumer.commitMessageSync.notCalled, 'no commit attempted')
+  t.deepEqual(unhandled, [], 'no unhandled rejection')
+
+  await ctx.stop()
+  t.end()
+})
+
+test('a message that fails before it reaches the pipelines is logged, committed, and does not become an unhandled rejection', async t => {
+  const unhandled = trackUnhandledRejections(t)
+  const ctx = createSetup()
+  await ctx.setup()
+
+  // JSON.stringify throws on a BigInt
+  const message = { value: { amount: 1n } }
+  ctx.consumer.emit('message', message)
+  await flush()
+
+  t.ok(ctx.Logger.error.calledWith('Event Stream Processor: processing failed on topic-event', sinon.match.instanceOf(TypeError)), 'failure logged')
+  t.ok(ctx.consumer.commitMessageSync.calledOnceWith(message), 'message still committed')
+  t.deepEqual(unhandled, [], 'no unhandled rejection')
+
+  await ctx.stop()
+  t.end()
+})
+
+test('a failure starting the Elasticsearch log is logged and does not become an unhandled rejection', async t => {
+  const unhandled = trackUnhandledRejections(t)
+  const elasticError = new Error('elasticsearch observable failed')
+  const ctx = createSetup({ elasticError })
+  await ctx.setup()
+
+  const message = { value: { metadata: { event: { type: 'log' } } } }
+  ctx.consumer.emit('message', message)
+  await flush()
+
+  t.ok(ctx.Logger.error.calledWith('Event Stream Processor: Elasticsearch logging failed', elasticError), 'failure logged')
+  t.ok(ctx.consumer.commitMessageSync.calledOnceWith(message), 'message committed')
+  t.deepEqual(unhandled, [], 'no unhandled rejection')
+
+  await ctx.stop()
   t.end()
 })

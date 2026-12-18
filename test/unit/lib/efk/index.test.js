@@ -180,21 +180,23 @@ test('initLogger connect handler executes', async t => {
   t.end()
 })
 
-test('initLogger error handler executes', async t => {
-  const { eventHandlers, createModule } = setupMocks()
+test('initLogger error handler logs the error without an unhandled rejection', async t => {
+  const { eventHandlers, loggerMock, createModule } = setupMocks()
   const efk = createModule()
 
-  // Suppress unhandled rejection from Promise.reject in handler
-  const handler = () => {}
+  const unhandled = []
+  const handler = (reason) => unhandled.push(reason)
   process.on('unhandledRejection', handler)
   t.teardown(() => process.removeListener('unhandledRejection', handler))
 
   await efk.initLogger('prefix', {})
   t.ok(eventHandlers.error, 'error handler exists')
-  eventHandlers.error(new Error('test error'))
-  // Keep the handler until the rejection has been reported
+  const error = new Error('test error')
+  eventHandlers.error(error)
+  // Give a rejection time to be reported
   await new Promise(resolve => setImmediate(resolve))
-  t.pass('error handler executed')
+  t.ok(loggerMock.error.calledWith('Event Stream Processor: fluentd logger error', error), 'error logged')
+  t.deepEqual(unhandled, [], 'no unhandled rejection')
   t.end()
 })
 
