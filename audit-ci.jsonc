@@ -6,11 +6,27 @@
   "allowlist": [
     // NOTE: Please add as much information as possible to any items added to the allowList
     //
-    // GHSA-hp3w-g68c-fv3c - sprintf-js: DoS through unbounded precision specifiers.
-    // No patched release exists: the advisory covers "<= 1.1.3" and 1.1.3 is the newest
-    // version published. Reached only through faucet, a dev-only test reporter, so it is
-    // never on a runtime path. Remove once sprintf-js 1.1.4 or later ships.
-    "GHSA-3g3m-2fjr-6pw4",
-    "GHSA-qxr8-q827-836c"
+    // GHSA-qxr8-q827-836c - glob: `ignore` patterns lack the braceExpandMax limit. Affects
+    // glob >=13.0.5 <=14.0.5, fixed only in 14.0.6. glob 13.0.7 (the newest 13.x) comes from
+    // nyc 18.0.0 and its test-exclude 8.0.0, rimraf 6.1.3 and spawn-wrap 3.0.0, which all ask
+    // for glob ^13.0.6, so no patched release exists in the major they accept. Dev-only
+    // (coverage tooling), never in the production image.
+    "GHSA-qxr8-q827-836c",
+    // GHSA-c6wh-w8c3-cv3g - glob: an absolute `ignore` pattern is bypassed when root/cwd
+    // contains braces. Affects glob <=14.0.5, fixed only in 14.0.6. Installed as glob 13.0.7
+    // (nyc 18.0.0 and its dependencies, ^13.0.6), glob 7.2.3 (tape 5.11.0 ^7.2.3, and rimraf
+    // 3.0.2 under eslint's flat-cache, ^7.1.3) and glob 6.0.4 (tapes 4.1.0, ^6.0.3); none of
+    // those majors has a fix. Dev-only (test runners, coverage and lint), never in the
+    // production image.
+    "GHSA-c6wh-w8c3-cv3g",
+    // GHSA-g3hv-75wg-m249 - minimatch: denial of service via globparts amplification. Affects
+    // minimatch >=7.0.0 <11.0.1, fixed in 11.0.1. minimatch 10.2.6 (the newest 10.x) comes
+    // from glob 13.0.7 and test-exclude 8.0.0 under nyc 18.0.0, which ask for ^10.2.2, so no
+    // patched release exists in that major. Dev-only (coverage tooling).
+    "GHSA-g3hv-75wg-m249",
+    // GHSA-c859-jr93-m5j4 - minimatch: minimatch.escape() output matches more or less than the
+    // literal input. Affects minimatch >=7.4.0 <=11.0.7, fixed in 11.0.8. Same minimatch 10.2.6
+    // under nyc 18.0.0 (^10.2.2), no patched 10.x. Dev-only (coverage tooling).
+    "GHSA-c859-jr93-m5j4"
   ]
 }

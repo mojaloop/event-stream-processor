@@ -120,6 +120,24 @@ test('ElasticSearchClient.getInstance returns cached on second call', async t =>
   t.end()
 })
 
+test('ElasticSearchClient.close closes the client once and the next getInstance creates a new one', async t => {
+  const { elasticsearchMock, clientMock, createModule } = setupMocks()
+  clientMock.close = sinon.stub()
+  const efk = createModule()
+
+  efk.ElasticSearchClient.close()
+  t.ok(clientMock.close.notCalled, 'nothing to close before getInstance')
+
+  await efk.ElasticSearchClient.getInstance()
+  efk.ElasticSearchClient.close()
+  efk.ElasticSearchClient.close()
+  t.equal(clientMock.close.callCount, 1, 'client closed once')
+
+  await efk.ElasticSearchClient.getInstance()
+  t.equal(elasticsearchMock.Client.callCount, 2, 'getInstance after close creates a new client')
+  t.end()
+})
+
 test('ElasticSearchClient.getInstance error path logs and rethrows', async t => {
   const pingErr = new Error('ping failed')
   pingErr.stack = 'ping failed stack'
@@ -162,19 +180,23 @@ test('initLogger connect handler executes', async t => {
   t.end()
 })
 
-test('initLogger error handler executes', async t => {
-  const { eventHandlers, createModule } = setupMocks()
+test('initLogger error handler logs the error without an unhandled rejection', async t => {
+  const { eventHandlers, loggerMock, createModule } = setupMocks()
   const efk = createModule()
 
-  // Suppress unhandled rejection from Promise.reject in handler
-  const handler = () => {}
+  const unhandled = []
+  const handler = (reason) => unhandled.push(reason)
   process.on('unhandledRejection', handler)
   t.teardown(() => process.removeListener('unhandledRejection', handler))
 
   await efk.initLogger('prefix', {})
   t.ok(eventHandlers.error, 'error handler exists')
-  eventHandlers.error(new Error('test error'))
-  t.pass('error handler executed')
+  const error = new Error('test error')
+  eventHandlers.error(error)
+  // Give a rejection time to be reported
+  await new Promise(resolve => setImmediate(resolve))
+  t.ok(loggerMock.error.calledWith('Event Stream Processor: fluentd logger error', error), 'error logged')
+  t.deepEqual(unhandled, [], 'no unhandled rejection')
   t.end()
 })
 

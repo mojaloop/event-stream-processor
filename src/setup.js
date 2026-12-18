@@ -45,13 +45,24 @@ const { createHealthCheckServer, defaultHealthHandler } = require('@mojaloop/cen
 const packageJson = require('../package.json')
 const { getSubServiceHealthBroker } = require('./lib/healthCheck/subServiceHealth')
 const Observables = require('./observables')
-const { initializeCache } = Observables.TraceObservable
+const { initializeCache, stopCache } = Observables.TraceObservable
+const { ElasticSearchClient } = require('./lib/efk')
+const { agent: apmAgent } = require('./lib/tracer')
+
+// How long the health check server waits for open requests when the service stops
+const SERVER_STOP_TIMEOUT_MS = 5000
+
+// What setup() opened, so that stop() can close it
+let healthCheckServer = null
+let subscriptions = []
+let consumerRegistered = false
 
 const setup = async () => {
   Rx.config.onUnhandledError = (err) => {
     console.warn(err)
   }
   Rx.config.useDeprecatedNextContext = true
+  consumerRegistered = true
   await registerEventHandler()
   await initializeCache(Config.CACHE_CONFIG)
   const topicName = Kafka.transformGeneralTopicName(Config.KAFKA_CONFIG.TOPIC_TEMPLATES.GENERAL_TOPIC_TEMPLATE.TEMPLATE, Enum.Events.Event.Action.EVENT)
@@ -59,27 +70,45 @@ const setup = async () => {
   const healthCheck = new HealthCheck(packageJson, [
     getSubServiceHealthBroker
   ])
-  await createHealthCheckServer(Config.PORT, defaultHealthHandler(healthCheck))
+  healthCheckServer = await createHealthCheckServer(Config.PORT, defaultHealthHandler(healthCheck))
 
   const topicObservable = Rx.Observable.create((observer) => {
-    consumer.on('message', async (message) => {
-      Logger.debug(`Central-Event-Processor :: Topic ${topicName} :: Payload: \n${JSON.stringify(message.value, null, 2)}`)
-      observer.next({ message })
-      if (!Consumer.isConsumerAutoCommitEnabled(topicName)) {
-        consumer.commitMessageSync(message)
+    // Nothing awaits this listener: an error thrown here would be an unhandled rejection, which ends the process under
+    // startingProcess. Processing and commit failures (e.g. a commit during a rebalance) are logged instead.
+    const onMessage = async (message) => {
+      try {
+        Logger.debug(`Central-Event-Processor :: Topic ${topicName} :: Payload: \n${JSON.stringify(message.value, null, 2)}`)
+        observer.next({ message })
+      } catch (err) {
+        Logger.error(`Event Stream Processor: processing failed on ${topicName}`, err)
       }
-    })
+      try {
+        if (!Consumer.isConsumerAutoCommitEnabled(topicName)) {
+          consumer.commitMessageSync(message)
+        }
+      } catch (err) {
+        Logger.error(`Event Stream Processor: commit failed on ${topicName}`, err)
+      }
+    }
+    consumer.on('message', onMessage)
+    // Teardown: when the last subscriber unsubscribes (stop(), or share() resetting before a resubscribe), remove the
+    // listener, so that a later subscription does not add a second one and no message is committed after unsubscribing
+    return () => consumer.removeListener('message', onMessage)
   })
 
   const sharedMessageObservable = topicObservable.pipe(share(), catchError(e => { return Rx.onErrorResumeNext(sharedMessageObservable) }))
 
-  sharedMessageObservable.subscribe(async props => {
-    Observables.elasticsearchClientObservable(props).subscribe({
-      next: v => Logger.debug(v),
-      error: (e) => Logger.error(e.stack),
-      completed: () => Logger.debug('elastic API log completed')
-    })
-  })
+  subscriptions.push(sharedMessageObservable.subscribe(props => {
+    try {
+      Observables.elasticsearchClientObservable(props).subscribe({
+        next: v => Logger.debug(v),
+        error: (e) => Logger.error(e.stack),
+        completed: () => Logger.debug('elastic API log completed')
+      })
+    } catch (err) {
+      Logger.error('Event Stream Processor: Elasticsearch logging failed', err)
+    }
+  }))
 
   const tracingObservable = sharedMessageObservable.pipe(
     filter(props => props.message.value.metadata.event.type === 'trace'),
@@ -90,13 +119,57 @@ const setup = async () => {
     flatMap(Observables.TraceObservable.sendTraceToApmObservable),
     catchError(e => { return Rx.onErrorResumeNext(tracingObservable) }))
 
-  tracingObservable.subscribe({
+  subscriptions.push(tracingObservable.subscribe({
     next: traceId => {
       Logger.debug(`traceId ${traceId} sent to APM`)
     },
     error: (e) => Logger.error(e.stack),
     completed: () => Logger.debug('trace info sent')
-  })
+  }))
+}
+
+/**
+ * @function stop
+ *
+ * @description Closes what setup() opened. The health check server goes first, then the Kafka consumer, so that no
+ * message is committed after the pipelines stop processing. Then the pipelines are unsubscribed, the spans already
+ * handed to the APM agent are flushed, and the trace cache (with its stale-trace timers) and the Elasticsearch client
+ * are closed. Every step runs even if an earlier one fails; the failures are thrown together at the end as an
+ * AggregateError. It is safe to call more than once, and after a setup() that failed part way.
+ *
+ * @returns {Promise<void>}
+ * @throws {AggregateError} - if any step failed
+ */
+const stop = async () => {
+  const steps = [
+    async () => {
+      const server = healthCheckServer
+      healthCheckServer = null
+      if (server) await server.stop({ timeout: SERVER_STOP_TIMEOUT_MS })
+    },
+    async () => {
+      if (!consumerRegistered) return
+      consumerRegistered = false
+      await Consumer.disconnectAll()
+    },
+    () => {
+      const openSubscriptions = subscriptions
+      subscriptions = []
+      openSubscriptions.forEach(subscription => subscription.unsubscribe())
+    },
+    () => new Promise(resolve => apmAgent.flush(() => resolve())),
+    () => stopCache(),
+    () => ElasticSearchClient.close()
+  ]
+  const failures = []
+  for (const step of steps) {
+    try {
+      await step()
+    } catch (err) {
+      failures.push(err)
+    }
+  }
+  if (failures.length) throw new AggregateError(failures, 'stop failed')
 }
 
 /**
@@ -124,5 +197,6 @@ const registerEventHandler = async () => {
 }
 
 module.exports = {
-  setup
+  setup,
+  stop
 }

@@ -50,7 +50,7 @@ test('tracer module starts agent and creates tracer', t => {
   })
 
   t.ok(AgentMock.start.calledOnce, 'Agent.start called')
-  t.ok(AgentMock.start.calledWith(configMock.APM), 'Agent.start called with APM config')
+  t.deepEqual(AgentMock.start.firstCall.args[0], { ...configMock.APM, captureExceptions: false }, 'Agent.start called with APM config, uncaught exceptions left to startingProcess')
   t.ok(agentInstance.captureError.calledOnce, 'captureError called')
   t.equal(tracerModule.agent, agentInstance, 'exports agent')
   t.ok(TracerMock.calledWith(agentInstance), 'Tracer created with agent')

@@ -9,6 +9,7 @@ const deserializeError = require('deserialize-error')
 const { Tracer, EventStatusType } = require('@mojaloop/event-sdk')
 const { merge } = require('lodash')
 const { tracer } = require('../lib/tracer')
+const { asyncObservable } = require('../lib/asyncObservable')
 
 const clientOptions = Config.CACHE.CATBOX_MEMORY
 let client
@@ -18,6 +19,18 @@ const initializeCache = async () => {
   client = new Catbox.Client(CatboxMemory, clientOptions)
   await client.start()
   return true
+}
+
+const stopCache = async () => {
+  for (const keyId of Object.keys(schedulers)) {
+    schedulers[keyId].unsubscribe()
+    delete schedulers[keyId]
+  }
+  if (client) {
+    const cache = client
+    client = undefined
+    await cache.stop()
+  }
 }
 
 const getKey = (traceId, tags) => {
@@ -54,7 +67,7 @@ const extractContextObservable = ({ message }) => {
 }
 
 const cacheSpanContextObservable = ({ spanContext, state, content }) => {
-  return Rx.Observable.create(async observable => {
+  return asyncObservable(async observable => {
     const { traceId, parentSpanId, tags, service, spanId } = spanContext
     const key = getKey(traceId, tags)
     const isStartSpan = () => {
@@ -99,7 +112,7 @@ const cacheSpanContextObservable = ({ spanContext, state, content }) => {
 }
 
 const findLastSpanObservable = ({ traceId, tags, latestSpanId }) => {
-  return Rx.Observable.create(async observable => {
+  return asyncObservable(async observable => {
     const key = getKey(traceId, tags)
 
     const cachedTrace = (await client.get(key)).item
@@ -156,7 +169,7 @@ const findLastSpanObservable = ({ traceId, tags, latestSpanId }) => {
 
 const recreateTraceObservable = ({ traceId, tags }) => {
   const key = getKey(traceId, tags)
-  return Rx.Observable.create(async observable => {
+  return asyncObservable(async observable => {
     try {
       const cachedTrace = (await client.get(key)).item
       if (cachedTrace.lastSpan && cachedTrace.masterSpan) {
@@ -234,7 +247,7 @@ const sendSpanToApm = currentSpan => {
 const sendTraceToApmObservable = (trace) => {
   const { traceId, tags } = trace[0].spanContext
   const key = getKey(traceId, tags)
-  return Rx.Observable.create(async observable => {
+  return asyncObservable(async observable => {
     try {
       for (const currentSpan of trace) {
         sendSpanToApm(currentSpan)
@@ -296,6 +309,7 @@ const finishStaleTrace = async (keyId) => {
 module.exports = {
   extractContextObservable,
   initializeCache,
+  stopCache,
   findLastSpanObservable,
   cacheSpanContextObservable,
   recreateTraceObservable,

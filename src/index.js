@@ -27,18 +27,10 @@
  ******/
 
 'use strict'
-const setup = require('./setup').setup
-const Logger = require('@mojaloop/central-services-logger')
 
-try {
-  // Lets have a catch-all for any unhandled Promises
-  process.on('unhandledRejection', (reason, promise) => {
-    console.error('unhandledRejection - promise', promise)
-    Logger.error(`Event Stream Processor error ${reason}`)
-  })
+const { Util: { startingProcess } } = require('@mojaloop/central-services-shared')
+const { setup, stop } = require('./setup')
 
-  // Setup the application
-  setup()
-} catch (err) {
-  Logger.error(`Event Stream Processor error ${err.stack}`)
-}
+// startingProcess owns the process exit: SIGINT/SIGTERM, an uncaught exception, an unhandled rejection or a failed
+// setup() run stop() and end the process
+module.exports = startingProcess(setup, stop)
