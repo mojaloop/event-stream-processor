@@ -9,6 +9,7 @@ const deserializeError = require('deserialize-error')
 const { Tracer, EventStatusType } = require('@mojaloop/event-sdk')
 const { merge } = require('lodash')
 const { tracer } = require('../lib/tracer')
+const { asyncObservable } = require('../lib/asyncObservable')
 
 const clientOptions = Config.CACHE.CATBOX_MEMORY
 let client
@@ -18,6 +19,18 @@ const initializeCache = async () => {
   client = new Catbox.Client(CatboxMemory, clientOptions)
   await client.start()
   return true
+}
+
+const stopCache = async () => {
+  for (const keyId of Object.keys(schedulers)) {
+    schedulers[keyId].unsubscribe()
+    delete schedulers[keyId]
+  }
+  if (client) {
+    const cache = client
+    client = undefined
+    await cache.stop()
+  }
 }
 
 const getKey = (traceId, tags) => {
@@ -54,7 +67,7 @@ const extractContextObservable = ({ message }) => {
 }
 
 const cacheSpanContextObservable = ({ spanContext, state, content }) => {
-  return Rx.Observable.create(async observable => {
+  return asyncObservable(async observable => {
     const { traceId, parentSpanId, tags, service, spanId } = spanContext
     const key = getKey(traceId, tags)
     const isStartSpan = () => {
@@ -98,8 +111,31 @@ const cacheSpanContextObservable = ({ spanContext, state, content }) => {
   })
 }
 
+// The error tags a span takes from its parent: the parent's errorCode tag, or the code of a failed parent
+const getParentErrorTags = (parentSpan) => {
+  const parentSpanTags = parentSpan.spanContext.tags
+  if ('errorCode' in parentSpanTags) return { errorCode: parentSpanTags.errorCode }
+  if ('code' in parentSpan.state && parentSpan.state.status === EventStatusType.failed) return { errorCode: parentSpan.state.code }
+  return null
+}
+
+// Whether a span ends its trace, by the END_CRITERIA for its transaction type and action
+const isLastSpan = ({ tags, service }, isError) => {
+  const { transactionAction, transactionType } = tags
+  if (Config.SPAN.END_CRITERIA[transactionType]) {
+    for (const criteria of Config.SPAN.END_CRITERIA[transactionType]) {
+      const actionCriteria = criteria[transactionAction]
+      if (actionCriteria && actionCriteria.service === service &&
+        (!('isError' in actionCriteria) || (actionCriteria.isError && isError))) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
 const findLastSpanObservable = ({ traceId, tags, latestSpanId }) => {
-  return Rx.Observable.create(async observable => {
+  return asyncObservable(async observable => {
     const key = getKey(traceId, tags)
 
     const cachedTrace = (await client.get(key)).item
@@ -113,36 +149,14 @@ const findLastSpanObservable = ({ traceId, tags, latestSpanId }) => {
       const { status, code } = state
       const parentSpan = cachedTrace.spans[parentSpanId]
       if (!parentSpan) continue
-      const parentSpanTags = parentSpan ? parentSpan.spanContext.tags : null
-      const errorTags = ('errorCode' in parentSpanTags)
-        ? { errorCode: parentSpanTags.errorCode }
-        : ('code' in parentSpan.state && parentSpan.state.status === EventStatusType.failed)
-            ? { errorCode: parentSpan.state.code }
-            : null
+      const parentSpanTags = parentSpan.spanContext.tags
+      const errorTags = getParentErrorTags(parentSpan)
       const masterTags = ('masterSpan' in parentSpanTags) ? { masterSpan: parentSpanTags.masterSpan } : null
       const tagsToApply = merge({ ...errorTags }, { tags: { ...tags, ...masterTags } })
       cachedTrace.spans[spanId] = { spanContext: merge(tagsToApply, { ...spanContext }), state, content }
 
-      const isLastSpan = () => {
-        const { transactionAction, transactionType } = tags
-        const isError = (!!(code) && status === EventStatusType.failed) || !!errorTags
-        if (Config.SPAN.END_CRITERIA[transactionType]) {
-          for (const criteria of Config.SPAN.END_CRITERIA[transactionType]) {
-            if (criteria[transactionAction]) {
-              if (criteria[transactionAction].service === service) {
-                if (('isError' in criteria[transactionAction]) && criteria[transactionAction].isError && isError) {
-                  return true
-                } else if (!('isError' in criteria[transactionAction])) {
-                  return true
-                }
-              }
-            }
-          }
-        }
-        return false
-      }
-
-      if (isLastSpan() || Config.SPAN.END_CRITERIA.exceptionList.includes(service)) { // TODO remove exceptionList when all traces have right tags
+      const isError = (!!(code) && status === EventStatusType.failed) || !!errorTags
+      if (isLastSpan(spanContext, isError) || Config.SPAN.END_CRITERIA.exceptionList.includes(service)) { // TODO remove exceptionList when all traces have right tags
         cachedTrace.lastSpan = spanContext
         await updateTraceToCache(key, cachedTrace, traceId)
         return observable.next({ traceId, tags })
@@ -154,34 +168,39 @@ const findLastSpanObservable = ({ traceId, tags, latestSpanId }) => {
   })
 }
 
+// Moves the master span to the front of the spans sorted by finish time, stretching it to the last finish, and walks
+// the spans after it. Returns the span ids found as parents; the walk stops at the first span outside the chain.
+const chainSpans = (sortedSpans) => {
+  let previousSpan
+  let currentSpan
+  const parentFound = []
+  for (const [index, span] of sortedSpans.entries()) {
+    currentSpan = span
+    if (currentSpan.spanContext.service === 'master-transfer' && !currentSpan.spanContext.parentSpanId) {
+      sortedSpans[index].spanContext.finishTimestamp = sortedSpans[sortedSpans.length - 1].spanContext.finishTimestamp
+      sortedSpans.unshift(currentSpan)
+      sortedSpans.splice(index, 1)
+      previousSpan = span
+    } else if (currentSpan.parentSpanId === previousSpan.spanId) {
+      parentFound.push(previousSpan.spanContext.spanId)
+      previousSpan = currentSpan
+    } else if (!parentFound.includes(currentSpan.spanContext.spanId)) {
+      break
+    } else {
+      previousSpan = currentSpan
+    }
+  }
+  return parentFound
+}
+
 const recreateTraceObservable = ({ traceId, tags }) => {
   const key = getKey(traceId, tags)
-  return Rx.Observable.create(async observable => {
+  return asyncObservable(async observable => {
     try {
       const cachedTrace = (await client.get(key)).item
       if (cachedTrace.lastSpan && cachedTrace.masterSpan) {
         const sortedSpans = Array.from(Object.values(cachedTrace.spans)).sort((a, b) => a.spanContext.finishTimestamp > b.spanContext.finishTimestamp ? 1 : a.spanContext.finishTimestamp < b.spanContext.finishTimestamp ? -1 : 0)
-        let previousSpan
-        let currentSpan
-        const parentFound = []
-        for (const [index, span] of sortedSpans.entries()) {
-          currentSpan = span
-          if (currentSpan.spanContext.service === 'master-transfer' && !currentSpan.spanContext.parentSpanId) {
-            sortedSpans[index].spanContext.finishTimestamp = sortedSpans[sortedSpans.length - 1].spanContext.finishTimestamp
-            sortedSpans.unshift(currentSpan)
-            sortedSpans.splice(index, 1)
-            previousSpan = span
-          } else {
-            if (currentSpan.parentSpanId === previousSpan.spanId) {
-              parentFound.push(previousSpan.spanContext.spanId)
-              previousSpan = currentSpan
-            } else if (!parentFound.includes(currentSpan.spanContext.spanId)) {
-              break
-            } else {
-              previousSpan = currentSpan
-            }
-          }
-        }
+        const parentFound = chainSpans(sortedSpans)
         if (parentFound.length > 0) {
           return observable.next(sortedSpans)
         } else {
@@ -234,7 +253,7 @@ const sendSpanToApm = currentSpan => {
 const sendTraceToApmObservable = (trace) => {
   const { traceId, tags } = trace[0].spanContext
   const key = getKey(traceId, tags)
-  return Rx.Observable.create(async observable => {
+  return asyncObservable(async observable => {
     try {
       for (const currentSpan of trace) {
         sendSpanToApm(currentSpan)
@@ -296,6 +315,7 @@ const finishStaleTrace = async (keyId) => {
 module.exports = {
   extractContextObservable,
   initializeCache,
+  stopCache,
   findLastSpanObservable,
   cacheSpanContextObservable,
   recreateTraceObservable,

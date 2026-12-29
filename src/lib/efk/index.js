@@ -45,8 +45,9 @@ const initLogger = async (prefix, options) => {
     Promise.resolve({ status: 'succes' })
   })
 
+  // A rejected promise here would be unhandled and end the process under startingProcess: log the error instead
   flogger.on('error', (error) => {
-    Promise.reject(error)
+    Logger.error('Event Stream Processor: fluentd logger error', error)
   })
 }
 
@@ -93,6 +94,12 @@ const ElasticSearchClient = (() => {
         instance = await createInstance()
       }
       return instance
+    },
+    close: () => {
+      if (instance) {
+        instance.close()
+        instance = undefined
+      }
     }
   }
 })()

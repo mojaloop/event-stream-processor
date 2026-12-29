@@ -82,10 +82,9 @@ test('elasticsearchClientObservable error path', t => {
     '@mojaloop/central-services-logger': loggerMock
   })
 
-  // Suppress the UnsubscriptionError from async Observable.create teardown
-  const handler = (err) => {
-    if (err && err.message && err.message.includes('unsubscribe is not a function')) { /* suppress */ }
-  }
+  // The failure must reach the subscriber only, not leave an unhandled rejection behind
+  const unhandled = []
+  const handler = (err) => unhandled.push(err)
   process.on('unhandledRejection', handler)
 
   const observable = mod.elasticsearchClientObservable({ message: { value: {} } })
@@ -93,9 +92,10 @@ test('elasticsearchClientObservable error path', t => {
   observable.subscribe({
     error: (e) => {
       t.equal(e.message, 'index failed', 'error propagated')
-      // Delay cleanup to allow async rejection to be caught
+      // Give a rejection from the teardown time to surface
       setTimeout(() => {
         process.removeListener('unhandledRejection', handler)
+        t.deepEqual(unhandled, [], 'no unhandled rejection')
         t.end()
       }, 100)
     }
