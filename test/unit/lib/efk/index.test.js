@@ -131,7 +131,7 @@ test('ElasticSearchClient.close closes the client once and the next getInstance 
   await efk.ElasticSearchClient.getInstance()
   efk.ElasticSearchClient.close()
   efk.ElasticSearchClient.close()
-  t.equal(clientMock.close.callCount, 1, 'client closed once')
+  sinon.assert.calledOnce(clientMock.close)
 
   await efk.ElasticSearchClient.getInstance()
   t.equal(elasticsearchMock.Client.callCount, 2, 'getInstance after close creates a new client')
@@ -195,7 +195,7 @@ test('initLogger error handler logs the error without an unhandled rejection', a
   eventHandlers.error(error)
   // Give a rejection time to be reported
   await new Promise(resolve => setImmediate(resolve))
-  t.ok(loggerMock.error.calledWith('Event Stream Processor: fluentd logger error', error), 'error logged')
+  sinon.assert.calledWith(loggerMock.error, 'Event Stream Processor: fluentd logger error', error)
   t.deepEqual(unhandled, [], 'no unhandled rejection')
   t.end()
 })

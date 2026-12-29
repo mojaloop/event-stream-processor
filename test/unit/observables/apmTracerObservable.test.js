@@ -209,7 +209,7 @@ test('stopCache cancels the stale-trace timers and stops the client once', async
   await mod.stopCache()
   await mod.stopCache()
   t.ok(scheduleSub.unsubscribe.called, 'stale-trace timer cancelled')
-  t.equal(clientMock.stop.callCount, 1, 'client stopped once')
+  sinon.assert.calledOnce(clientMock.stop)
   t.end()
 })
 

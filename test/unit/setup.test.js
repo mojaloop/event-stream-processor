@@ -107,7 +107,7 @@ test('setup starts the consumer, the cache and the health check server, and proc
   ctx.consumer.emit('message', message)
   await new Promise(resolve => setImmediate(resolve))
   t.ok(ctx.elasticsearchClientObservable.calledOnceWith({ message }), 'message sent to Elasticsearch')
-  t.ok(ctx.consumer.commitMessageSync.calledOnceWith(message), 'message committed')
+  sinon.assert.calledOnceWithExactly(ctx.consumer.commitMessageSync, message)
 
   await ctx.stop()
   t.end()
@@ -122,8 +122,8 @@ test('stop closes what setup opened, once, health check server first', async t =
 
   t.ok(ctx.server.stop.calledOnceWith({ timeout: 5000 }), 'health check server stopped once')
   t.ok(ctx.Consumer.disconnectAll.calledOnce, 'Kafka consumer disconnected once')
-  t.ok(ctx.server.stop.calledBefore(ctx.Consumer.disconnectAll), 'server stopped before the consumer')
-  t.ok(ctx.Consumer.disconnectAll.calledBefore(ctx.apmAgent.flush), 'consumer disconnected before the APM flush')
+  // health check server, then the Kafka consumer, then the APM flush
+  sinon.assert.callOrder(ctx.server.stop, ctx.Consumer.disconnectAll, ctx.apmAgent.flush)
   t.ok(ctx.TraceObservable.stopCache.called, 'trace cache stopped')
   t.ok(ctx.ElasticSearchClient.close.called, 'Elasticsearch client closed')
 
@@ -144,7 +144,7 @@ test('stop after a failed setup closes the consumer and skips the server it neve
 
   await ctx.stop()
   t.ok(ctx.createHealthCheckServer.notCalled, 'health check server never started')
-  t.ok(ctx.server.stop.notCalled, 'no server to stop')
+  sinon.assert.notCalled(ctx.server.stop)
   t.ok(ctx.Consumer.disconnectAll.calledOnce, 'consumer disconnected')
   t.ok(ctx.TraceObservable.stopCache.calledOnce, 'trace cache stopped')
   t.end()
@@ -162,7 +162,7 @@ test('stop runs every step when some fail and throws their errors together', asy
     t.equal(err.message, 'stop failed', 'AggregateError message')
     t.deepEqual(err.errors.map(e => e.message), ['server stop failed', 'cache stop failed'], 'both failures reported, in step order')
   }
-  t.ok(ctx.Consumer.disconnectAll.calledOnce, 'consumer disconnected after the server stop failed')
+  sinon.assert.calledOnce(ctx.Consumer.disconnectAll)
   t.ok(ctx.apmAgent.flush.calledOnce, 'APM agent flushed')
   t.ok(ctx.ElasticSearchClient.close.calledOnce, 'Elasticsearch client closed after the cache stop failed')
 
@@ -189,7 +189,7 @@ test('a failed commit is logged and does not become an unhandled rejection', asy
   await flush()
 
   t.ok(ctx.consumer.commitMessageSync.calledTwice, 'commit attempted for each message')
-  t.ok(ctx.Logger.error.calledWith('Event Stream Processor: commit failed on topic-event', commitError), 'commit failure logged')
+  sinon.assert.calledWith(ctx.Logger.error, 'Event Stream Processor: commit failed on topic-event', commitError)
   t.ok(ctx.elasticsearchClientObservable.calledTwice, 'messages still processed after a failed commit')
   t.deepEqual(unhandled, [], 'no unhandled rejection')
 
@@ -206,7 +206,7 @@ test('a failed auto-commit check is logged and does not become an unhandled reje
   ctx.consumer.emit('message', { value: { metadata: { event: { type: 'log' } } } })
   await flush()
 
-  t.ok(ctx.Logger.error.calledWith('Event Stream Processor: commit failed on topic-event', autoCommitCheckError), 'failure logged')
+  sinon.assert.calledWith(ctx.Logger.error, 'Event Stream Processor: commit failed on topic-event', autoCommitCheckError)
   t.ok(ctx.consumer.commitMessageSync.notCalled, 'no commit attempted')
   t.deepEqual(unhandled, [], 'no unhandled rejection')
 
@@ -224,7 +224,7 @@ test('a message that fails before it reaches the pipelines is logged, committed,
   ctx.consumer.emit('message', message)
   await flush()
 
-  t.ok(ctx.Logger.error.calledWith('Event Stream Processor: processing failed on topic-event', sinon.match.instanceOf(TypeError)), 'failure logged')
+  sinon.assert.calledWith(ctx.Logger.error, 'Event Stream Processor: processing failed on topic-event', sinon.match.instanceOf(TypeError))
   t.ok(ctx.consumer.commitMessageSync.calledOnceWith(message), 'message still committed')
   t.deepEqual(unhandled, [], 'no unhandled rejection')
 
@@ -242,7 +242,7 @@ test('a failure starting the Elasticsearch log is logged and does not become an 
   ctx.consumer.emit('message', message)
   await flush()
 
-  t.ok(ctx.Logger.error.calledWith('Event Stream Processor: Elasticsearch logging failed', elasticError), 'failure logged')
+  sinon.assert.calledWith(ctx.Logger.error, 'Event Stream Processor: Elasticsearch logging failed', elasticError)
   t.ok(ctx.consumer.commitMessageSync.calledOnceWith(message), 'message committed')
   t.deepEqual(unhandled, [], 'no unhandled rejection')
 
@@ -267,7 +267,7 @@ test('the tracing pipeline resubscribes after an error without adding another me
   ctx.consumer.emit('message', traceMessage)
   await flush()
   t.ok(ctx.TraceObservable.extractContextObservable.calledOnceWith({ message: traceMessage }), 'resubscribed pipeline processes the next trace message once')
-  t.equal(ctx.consumer.commitMessageSync.callCount, 4, 'each message committed once')
+  sinon.assert.callCount(ctx.consumer.commitMessageSync, 4)
   t.deepEqual(unhandled, [], 'no unhandled rejection')
 
   await ctx.stop()
@@ -284,6 +284,6 @@ test('stop removes the message listener, so a later message is neither processed
   ctx.consumer.emit('message', { value: { metadata: { event: { type: 'log' } } } })
   await flush()
   t.ok(ctx.elasticsearchClientObservable.notCalled, 'message not processed')
-  t.ok(ctx.consumer.commitMessageSync.notCalled, 'message not committed')
+  sinon.assert.notCalled(ctx.consumer.commitMessageSync)
   t.end()
 })
