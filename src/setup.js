@@ -152,14 +152,14 @@ const stop = async () => {
       consumerRegistered = false
       await Consumer.disconnectAll()
     },
-    () => {
+    async () => {
       const openSubscriptions = subscriptions
       subscriptions = []
       openSubscriptions.forEach(subscription => subscription.unsubscribe())
     },
     () => new Promise(resolve => apmAgent.flush(() => resolve())),
     () => stopCache(),
-    () => ElasticSearchClient.close()
+    async () => ElasticSearchClient.close()
   ]
   const failures = []
   for (const step of steps) {
